@@ -1,7 +1,7 @@
 import { io, Socket } from 'socket.io-client';
 
 export type ConnectionState = 'disconnected' | 'waiting' | 'connecting' | 'connected' | 'error';
-export type TransferState = 'idle' | 'sending' | 'receiving' | 'complete';
+export type TransferState = 'idle' | 'sending' | 'receiving' | 'complete' | 'canceled';
 
 export interface TransferUpdate {
     status: TransferState;
@@ -24,6 +24,9 @@ export class P2PClient {
     private dc: RTCDataChannel | null = null;
     private roomId = '';
     private isInitiator = false;
+    private cancelRequested = false;
+    private activeFile: { name: string; size: number; mime?: string } | null = null;
+    private cleanupIncomingTransfer: (() => void) | null = null;
 
     constructor(private callbacks: EventCallbacks) { }
 
@@ -118,8 +121,15 @@ export class P2PClient {
         });
 
         this.socket.on('peer-left', () => {
+            if (this.activeFile) {
+                this.callbacks.onError('Peer left before the file transfer completed.');
+            }
             this.callbacks.onConnectionChange('disconnected');
             this.callbacks.onTransferUpdate({ status: 'idle', progress: 0 });
+            this.activeFile = null;
+            this.cancelRequested = false;
+            this.cleanupIncomingTransfer?.();
+            this.cleanupIncomingTransfer = null;
             this.disconnectPC();
         });
     }
@@ -163,6 +173,23 @@ export class P2PClient {
         let fileHandle: FileSystemFileHandle | null = null;
         let writable: FileSystemWritableFileStream | null = null;
         let writeQueue: Promise<void> = Promise.resolve();
+        let receiveCanceled = false;
+
+        const cleanupIncomingTransfer = () => {
+            receiveCanceled = true;
+            receiveBuffer = [];
+            receivedSize = 0;
+            incomingMeta = null;
+            fileHandle = null;
+            this.activeFile = null;
+            if (writable) {
+                writable.abort().catch(() => { });
+                writable = null;
+            }
+            writeQueue = Promise.resolve();
+        };
+
+        this.cleanupIncomingTransfer = cleanupIncomingTransfer;
 
         this.dc.onopen = () => {
             this.callbacks.onConnectionChange('connected');
@@ -177,7 +204,9 @@ export class P2PClient {
                 try {
                     const msg = JSON.parse(e.data);
                     if (msg.type === 'meta') {
+                        receiveCanceled = false;
                         incomingMeta = { name: msg.name, size: msg.size, mime: msg.mime } ;
+                        this.activeFile = incomingMeta;
                         receiveBuffer = [];
                         receivedSize = 0;
                         fileHandle = null;
@@ -200,6 +229,8 @@ export class P2PClient {
                             file: { name: msg.name, size: msg.size, mime: msg.mime }
                         });
                     } else if (msg.type === 'eof') {
+                        if (receiveCanceled || !incomingMeta) return;
+
                         let url: string;
                         if (writable && fileHandle) {
                             await writeQueue;
@@ -215,12 +246,20 @@ export class P2PClient {
                         receiveBuffer = [];
                         writable = null;
                         fileHandle = null;
+                        this.activeFile = null;
                         this.callbacks.onTransferUpdate({ status: 'complete', progress: 100, file: incomingMeta });
+                    } else if (msg.type === 'cancel') {
+                        const canceledFile = incomingMeta ? { name: incomingMeta.name, size: incomingMeta.size, mime: incomingMeta.mime } : this.activeFile || undefined;
+                        cleanupIncomingTransfer();
+                        this.callbacks.onTransferUpdate({ status: 'canceled', progress: 0, file: canceledFile });
+                        this.callbacks.onError('The file transfer was canceled.');
                     }
                 } catch (err) {
                     console.error('Failed to parse metadata', err);
                 }
             } else if (e.data instanceof ArrayBuffer) {
+                if (receiveCanceled) return;
+
                 if (writable) {
                     writeQueue = writeQueue.then(() => writable?.write(e.data)).catch(err => {
                         console.error('Write error', err);
@@ -257,6 +296,9 @@ export class P2PClient {
             return;
         }
 
+        this.cancelRequested = false;
+        this.activeFile = { name: file.name, size: file.size, mime: file.type };
+
         this.callbacks.onTransferUpdate({
             status: 'sending',
             progress: 0,
@@ -270,6 +312,8 @@ export class P2PClient {
         let lastUpdateTime = 0;
 
         while (offset < file.size) {
+            if (this.cancelRequested) break;
+
             if (this.dc.bufferedAmount > 1024 * 1024 * 12) { // 12MB buffer limit
                 await new Promise<void>((resolve) => {
                     this.dc!.onbufferedamountlow = () => {
@@ -279,10 +323,19 @@ export class P2PClient {
                 });
             }
 
-            if (this.dc.readyState !== 'open') break;
+            if (this.cancelRequested) break;
+
+            if (this.dc.readyState !== 'open') {
+                this.activeFile = null;
+                this.callbacks.onError('Connection closed before the file transfer completed.');
+                this.callbacks.onTransferUpdate({ status: 'idle', progress: 0 });
+                return;
+            }
 
             const chunk = file.slice(offset, offset + chunkSize);
             const buffer = await chunk.arrayBuffer();
+
+            if (this.cancelRequested) break;
 
             this.dc.send(buffer);
             offset += buffer.byteLength;
@@ -298,10 +351,30 @@ export class P2PClient {
             }
         }
 
+        if (this.cancelRequested) {
+            this.activeFile = null;
+            this.callbacks.onTransferUpdate({ status: 'canceled', progress: Math.min(100, (offset / file.size) * 100), file: { name: file.name, size: file.size } });
+            return;
+        }
+
         if (this.dc.readyState === 'open') {
             this.dc.send(JSON.stringify({ type: 'eof' }));
+            this.activeFile = null;
             this.callbacks.onTransferUpdate({ status: 'complete', progress: 100, file: { name: file.name, size: file.size } });
         }
+    }
+
+    cancelTransfer(notifyPeer = true) {
+        const canceledFile = this.activeFile || undefined;
+        this.cancelRequested = true;
+        this.cleanupIncomingTransfer?.();
+
+        if (notifyPeer && this.dc?.readyState === 'open') {
+            this.dc.send(JSON.stringify({ type: 'cancel' }));
+        }
+
+        this.activeFile = null;
+        this.callbacks.onTransferUpdate({ status: 'canceled', progress: 0, file: canceledFile });
     }
 
     private disconnectPC() {
@@ -316,6 +389,9 @@ export class P2PClient {
     }
 
     disconnect() {
+        if (this.activeFile) {
+            this.cancelTransfer(true);
+        }
         this.disconnectPC();
         if (this.socket) {
             if (this.roomId) {

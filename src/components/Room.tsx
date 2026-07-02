@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { type ChangeEvent, useEffect, useRef, useState } from 'react';
 import { P2PClient, ConnectionState, TransferUpdate } from '../lib/p2p';
-import { Wifi, Copy, File, UploadCloud, CheckCircle, XCircle, Loader2 } from 'lucide-react';
+import { Wifi, Copy, File, UploadCloud, CheckCircle, XCircle, Loader2, Ban } from 'lucide-react';
 import { cn } from '../lib/utils';
 
 interface RoomProps {
@@ -65,7 +65,7 @@ export function Room({ roomId, onLeave }: RoomProps) {
   const isTransferring = transferUpdate.status === 'sending' || transferUpdate.status === 'receiving';
 
   useEffect(() => {
-    let timeoutId: NodeJS.Timeout;
+    let timeoutId: ReturnType<typeof setTimeout>;
 
     const resetTimer = () => {
       clearTimeout(timeoutId);
@@ -105,9 +105,10 @@ export function Room({ roomId, onLeave }: RoomProps) {
     };
   }, [roomId]);
 
-  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileSelect = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file && clientRef.current) {
+      setError(null);
       clientRef.current.sendFile(file);
     }
     if (fileInputRef.current) {
@@ -117,6 +118,17 @@ export function Room({ roomId, onLeave }: RoomProps) {
 
   const copyRoomId = () => {
     navigator.clipboard.writeText(roomId);
+  };
+
+  const cancelTransfer = () => {
+    clientRef.current?.cancelTransfer();
+  };
+
+  const leaveRoom = () => {
+    if (isTransferring) {
+      clientRef.current?.cancelTransfer();
+    }
+    onLeave();
   };
 
   return (
@@ -142,7 +154,7 @@ export function Room({ roomId, onLeave }: RoomProps) {
             </div>
           </div>
         </div>
-        <button onClick={onLeave} className="px-3 py-1.5 bg-white/5 hover:bg-white/10 text-white text-xs font-medium rounded border border-white/10 transition-colors whitespace-nowrap">
+        <button onClick={leaveRoom} className="px-3 py-1.5 bg-white/5 hover:bg-white/10 text-white text-xs font-medium rounded border border-white/10 transition-colors whitespace-nowrap">
           Leave Room
         </button>
       </div>
@@ -207,11 +219,11 @@ export function Room({ roomId, onLeave }: RoomProps) {
         )}
 
         {/* Transfer Progress */}
-        {(transferUpdate.status === 'sending' || transferUpdate.status === 'receiving' || transferUpdate.status === 'complete') && transferUpdate.file && (
+        {(transferUpdate.status === 'sending' || transferUpdate.status === 'receiving' || transferUpdate.status === 'complete' || transferUpdate.status === 'canceled') && transferUpdate.file && (
           <div className="flex-1 flex flex-col">
             <h2 className="text-sm font-semibold text-white mb-4 flex items-center gap-2">
               <svg className="w-4 h-4 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4"></path></svg>
-              Active Transfer
+              {transferUpdate.status === 'canceled' ? 'Transfer Canceled' : 'Active Transfer'}
             </h2>
 
             <div className="bg-[#161B22] border border-white/5 rounded-xl p-4">
@@ -224,14 +236,16 @@ export function Room({ roomId, onLeave }: RoomProps) {
                     <h3 className="text-sm font-medium text-white max-w-[200px] sm:max-w-[300px] truncate" title={transferUpdate.file.name}>{transferUpdate.file.name}</h3>
                     <p className="text-xs text-gray-500">
                       {transferUpdate.status === 'sending' ? 'Sending' :
-                        transferUpdate.status === 'receiving' ? 'Receiving' : 'Complete'} • {formatBytes(transferUpdate.file.size)}
+                        transferUpdate.status === 'receiving' ? 'Receiving' :
+                          transferUpdate.status === 'canceled' ? 'Canceled' : 'Complete'} • {formatBytes(transferUpdate.file.size)}
                     </p>
                   </div>
                 </div>
                 <div className="text-right">
                   <p className="text-sm font-mono text-blue-400">{Math.round(transferUpdate.progress)}%</p>
                   <p className="text-[10px] text-gray-500">
-                    {transferUpdate.status === 'complete' ? 'Done' : 'In Progress'}
+                    {transferUpdate.status === 'complete' ? 'Done' :
+                      transferUpdate.status === 'canceled' ? 'Canceled' : 'In Progress'}
                   </p>
                 </div>
               </div>
@@ -241,6 +255,8 @@ export function Room({ roomId, onLeave }: RoomProps) {
                     "h-full rounded-full transition-all duration-300",
                     transferUpdate.status === 'complete'
                       ? "bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.5)]"
+                      : transferUpdate.status === 'canceled'
+                        ? "bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]"
                       : "bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.5)]"
                   )}
                   style={{ width: `${transferUpdate.progress}%` }}
@@ -253,12 +269,31 @@ export function Room({ roomId, onLeave }: RoomProps) {
               </div>
             </div>
 
+            {(transferUpdate.status === 'sending' || transferUpdate.status === 'receiving') && (
+              <button
+                onClick={cancelTransfer}
+                className="w-full py-2.5 mt-6 bg-red-500/10 hover:bg-red-500/20 text-red-300 text-xs font-medium rounded border border-red-500/30 transition-colors flex items-center justify-center gap-2"
+              >
+                <Ban className="w-4 h-4" />
+                Cancel Transfer
+              </button>
+            )}
+
             {transferUpdate.status === 'complete' && (
               <button
                 onClick={() => setTransferUpdate({ status: 'idle', progress: 0 })}
                 className="w-full py-2.5 mt-6 bg-white/5 hover:bg-white/10 text-white text-xs font-medium rounded border border-white/10 transition-colors"
               >
                 Send Another File
+              </button>
+            )}
+
+            {transferUpdate.status === 'canceled' && (
+              <button
+                onClick={() => setTransferUpdate({ status: 'idle', progress: 0 })}
+                className="w-full py-2.5 mt-6 bg-white/5 hover:bg-white/10 text-white text-xs font-medium rounded border border-white/10 transition-colors"
+              >
+                Back to File Picker
               </button>
             )}
           </div>
